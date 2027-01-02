@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
 from api import main
+from api.models.llm_provider import LLMProvider
 from api.models.provider_manager import ProviderManager
 from api.models.schemas import ChatResponse
 from api.services import memory
@@ -600,9 +601,41 @@ async def _stream_reply(**_kwargs):
     yield " from the stream"
 
 
-async def _failing_stream_reply(**_kwargs):
-    yield "Partial reply"
-    raise RuntimeError("Provider failed after the first token")
+class _FailingReplyProvider(LLMProvider):
+    """Exercise both provider exceptions and explicit failure results."""
+
+    def __init__(self, failure_mode):
+        self.failure_mode = failure_mode
+        self.failed = False
+
+    def generate(self, prompt, max_tokens):
+        if self.failed:
+            if self.failure_mode == "exception":
+                raise RuntimeError("Provider unavailable")
+            return "Sorry, I'm having trouble generating a response right now."
+        return "Previous answer"
+
+    def generate_with_status(self, prompt, max_tokens):
+        return self.generate(prompt, max_tokens), not self.failed
+
+    async def generate_stream(self, prompt, max_tokens):
+        async for token, _ in self.generate_stream_with_status(prompt, max_tokens):
+            yield token
+
+    async def generate_stream_with_status(self, prompt, max_tokens):
+        if not self.failed:
+            yield "Previous answer", True
+            return
+        yield "Partial reply", True
+        if self.failure_mode == "exception":
+            raise RuntimeError("Provider failed after the first token")
+        yield "Sorry, I'm having trouble generating a response right now.", False
+
+
+@pytest.fixture(name="failing_reply_provider", params=["exception", "status"])
+def fixture_failing_reply_provider(request):
+    """Keep inference deterministic while using the actual provider interface."""
+    return _FailingReplyProvider(request.param)
 
 
 async def _app_with_stream_timeout(scope, receive, send):
@@ -671,12 +704,11 @@ def test_streamed_session_survives_restart(
 
 @pytest.mark.parametrize("transport", ["text", "upload", "stream"])
 def test_failed_reply_preserves_existing_transcript(
-    transport, tmp_path, mocker, mock_llm_provider, mock_get_relevant_documents
+    transport, tmp_path, mocker, failing_reply_provider, mock_get_relevant_documents
 ):
     """A failed reply must not replace or extend a previously persisted turn."""
-    mock_llm_provider.generate.return_value = "Previous answer"
     mock_get_relevant_documents.return_value = ([], [])
-    mocker.patch.object(main.chatbot, "provider_manager", ProviderManager(mock_llm_provider))
+    mocker.patch.object(main.chatbot, "provider_manager", ProviderManager(failing_reply_provider))
     mocker.patch.object(main, "sync_provider_env")
     mocker.patch.object(main, "refresh_graph_if_stale")
     mocker.patch("api.services.chat_service.build_graph_runtime_context", None)
@@ -706,8 +738,7 @@ def test_failed_reply_preserves_existing_transcript(
         snapshot = tmp_path / "sessions" / f"{session_id}.json"
         assert json.loads(snapshot.read_text(encoding="utf-8")) == previous_turn
         persisted.clear()
-        mock_llm_provider.generate.side_effect = RuntimeError("Provider unavailable")
-        mock_llm_provider.generate_stream = _failing_stream_reply
+        failing_reply_provider.failed = True
         fallback = "Sorry, I'm having trouble generating a response right now."
 
         if transport == "stream":
